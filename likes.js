@@ -6,7 +6,7 @@
  *   node likes.js --sessions=1    # one order, then exit
  *   node likes.js --check         # verify the form, never submits
  *   node likes.js --headless      # no window
- *   node likes.js --link=https://www.instagram.com/p/OTHER/
+ *   node likes.js --link=https://www.instagram.com/reel/OTHER/
  *
  * The automation itself lives in zefame.js - this file only decides which page
  * and which reel. An explicit --url or --link still overrides these.
@@ -22,7 +22,7 @@ import { run } from './zefame.js';
 
 const LIKES = {
   startUrl: 'https://zefame.com/en/free-instagram-likes',
-  reelUrl: 'https://www.instagram.com/p/Ddx6_sEE9qw/',
+  reelUrl: 'https://www.instagram.com/reel/DgHUU-MtDxp/',
   cooldownMs: 1_860_000, // 31 minutes - the site's limit is 30
   // Its own Chromium profile, so it can run at the same time as views.js. See
   // the note in views.js - sharing one directory stops the second process.

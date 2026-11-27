@@ -24,12 +24,12 @@
       "enabled": true,
       "autoStart": true,
       "startUrl": "https://zefame.com/en/free-instagram-likes",
-      "reelUrl": "https://www.instagram.com/p/Ddx6_sEE9qw/",
+      "reelUrl": "https://www.instagram.com/reel/DgHUU-MtDxp/",
       "cooldownSeconds": 1860,
       "waitSeconds": 70,
       "timesMax": 0,
       "headless": true,
-      "note": "Only 10 likes per order and a 30 min site limit, so this is ~20 likes/hour against ~3000 views/hour for views. Runs on its own reel, separate from the views session, so the two counts stay separate."
+      "note": "Only 10 likes per order and a 30 min site limit, so this is ~20 likes/hour against ~3000 views/hour for views. Uses the same reel as views, but on a different Zefame page, so the two counts stay separate."
     }
   ]
 }
