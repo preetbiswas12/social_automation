@@ -20,7 +20,7 @@ import { run } from './zefame.js';
 
 const VIEWS = {
   startUrl: 'https://zefame.com/en/free-instagram-views',
-  reelUrl: 'https://www.instagram.com/reel/Ddwn0ZwzX6w/',
+  reelUrl: 'https://www.instagram.com/reel/DgHUU-MtDxp/',
   cooldownMs: 360_000, // 6 minutes
   // Each service needs its own Chromium profile. Two processes cannot share one
   // - the second dies with "Failed to create a ProcessSingleton for your profile
