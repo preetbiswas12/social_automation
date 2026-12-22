@@ -36,7 +36,7 @@ const DEFAULTS = {
   // Can be overridden per run with --url= / --link=, or in the environment as
   // START_URL / REEL_URL (used by the Render deployment).
   startUrl: 'https://zefame.com/en/free-instagram-views',
-  reelUrl: 'https://www.instagram.com/reel/DhNouEfh8gU/',
+  reelUrl: 'https://www.instagram.com/reel/DhNouEfh8gU',
   buttonText: 'Get Now',
   successText: 'Success',
 
@@ -169,10 +169,27 @@ let target = CONFIG.target;
  *  no --target the original single shared directory is used, so the plain
  *  command line case is unchanged.
  */
-const PROFILE_DIR = () =>
-  target
+const PROFILE_DIR = () => {
+  // Check if user wants to use their real Chrome profile (with login/cookies)
+  const useRealProfile = CONFIG.useRealProfile || process.env.USE_REAL_PROFILE === '1';
+  
+  if (useRealProfile) {
+    // Windows Chrome default profile path
+    const realProfile = process.platform === 'win32'
+      ? path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/User Data/Default')
+      : process.platform === 'darwin'
+        ? path.join(process.env.HOME || '', 'Library/Application Support/Google/Chrome/Default')
+        : path.join(process.env.HOME || '', '.config/google-chrome/Default');
+    
+    log(`  Using REAL Chrome profile: ${realProfile}`);
+    return realProfile;
+  }
+  
+  // Default: isolated profile per target
+  return target
     ? path.join(ROOT, '.chrome-profile', target.replace(/[^A-Za-z0-9_-]/g, '') || 'default')
     : path.join(ROOT, '.chrome-profile');
+};
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const stamp = () => new Date().toLocaleString('en-GB');

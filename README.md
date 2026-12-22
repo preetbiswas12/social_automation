@@ -318,7 +318,7 @@ Every default can be overridden on the command line:
 | Flag | Default | What it does |
 | --- | --- | --- |
 | `--url=` | `https://zefame.com/en/free-instagram-views` | page to open |
-| `--link=` | `https://www.instagram.com/reel/DhNouEfh8gU/` | reel link to paste |
+| `--link=` | `https://www.instagram.com/reel/DhNouEfh8gU` | reel link to paste |
 | `--cycles=` / `--sessions=` | unlimited | how many sessions to run |
 | `--wait=` | `70000` | ms to wait after clicking before checking (70s) |
 | `--cooldown=` | `360000` | ms between sessions (6 min) |

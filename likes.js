@@ -22,7 +22,7 @@ import { run } from './zefame.js';
 
 const LIKES = {
   startUrl: 'https://zefame.com/en/free-instagram-likes',
-  reelUrl: 'https://www.instagram.com/reel/DhNouEfh8gU/',
+  reelUrl: 'https://www.instagram.com/reel/DhNouEfh8gU',
   cooldownMs: 1_860_000, // 31 minutes - the site's limit is 30
   // Its own Chromium profile, so it can run at the same time as views.js. See
   // the note in views.js - sharing one directory stops the second process.
