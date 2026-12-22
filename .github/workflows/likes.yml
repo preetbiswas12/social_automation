@@ -32,8 +32,8 @@ jobs:
           npm ci
           command -v xvfb-run || sudo apt-get update && sudo apt-get install -y xvfb
 
-      - name: Install Chromium
-        run: npx playwright install --with-deps chromium
+      - name: Install Chrome (smaller bundle)
+        run: npx playwright install --with-deps chrome
 
       - name: One order, headed under the virtual display
         # No --max-wait: the session waits until the site shows success or an

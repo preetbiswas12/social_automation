@@ -31,7 +31,7 @@ cd "$APP_DIR"
 npm install --omit=dev
 
 echo "==> Installing the browser and its system libraries"
-npx playwright install --with-deps chromium
+npx playwright install --with-deps chrome
 
 echo "==> Setting permissions"
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
