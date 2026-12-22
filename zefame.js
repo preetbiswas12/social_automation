@@ -36,7 +36,7 @@ const DEFAULTS = {
   // Can be overridden per run with --url= / --link=, or in the environment as
   // START_URL / REEL_URL (used by the Render deployment).
   startUrl: 'https://zefame.com/en/free-instagram-views',
-  reelUrl: 'https://www.instagram.com/reel/DgHUU-MtDxp/',
+  reelUrl: 'https://www.instagram.com/reel/DhNouEfh8gU/',
   buttonText: 'Get Now',
   successText: 'Success',
 
