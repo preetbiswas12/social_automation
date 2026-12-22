@@ -1129,6 +1129,14 @@ async function main() {
       session += 1;
       let outcome;
 
+      // FRESH BROWSER PER SESSION: Close old context to clear localStorage/Device UUID
+      // This prevents the site from tracking repeat requests via cached Device UUID
+      if (context) {
+        log('  closing browser to clear Device UUID cache for fresh session');
+        await context.close().catch(() => {});
+        context = null;
+      }
+
       // One retry, because a dead browser is recoverable and a real failure
       // is not - without this a single crash would end a long unattended run.
       for (let attempt = 1; attempt <= 2; attempt++) {
