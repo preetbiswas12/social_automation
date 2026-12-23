@@ -170,6 +170,14 @@ const CONFIG = {
     args['no-sandbox'],
     ENV.asRoot || ['1', 'true', 'yes'].includes((process.env.NO_SANDBOX || '').toLowerCase()),
   ),
+  // Where the HEADED window goes. Default maximized (current behaviour: a
+  // visible window you can watch, e.g. under Xvfb+openbox in CI). On your own
+  // desktop a fresh maximized window every session steals focus each cycle;
+  // minimized (--start-minimized) or offscreen (window opened at
+  // -32000,-32000, never visible) keep the browser headed/rendering without
+  // putting a window in your face. Headless ignores this entirely.
+  // Set with --window-placement=minimized|offscreen or WINDOW_PLACEMENT=...
+  windowPlacement: String(args['window-placement'] || process.env.WINDOW_PLACEMENT || 'maximized').toLowerCase(),
 };
 
 const SHOTS_DIR = path.join(ROOT, 'shots');
@@ -462,7 +470,15 @@ async function launch() {
   ensureBrowsersPath();
 
   const args = ['--disable-blink-features=AutomationControlled'];
-  if (!CONFIG.headless) args.push('--start-maximized');
+  if (!CONFIG.headless) {
+    if (CONFIG.windowPlacement === 'minimized') {
+      args.push('--start-minimized');
+    } else if (CONFIG.windowPlacement === 'offscreen') {
+      args.push('--window-position=-32000,-32000', '--window-size=1920,1080');
+    } else {
+      args.push('--start-maximized');
+    }
+  }
   if (CONFIG.noSandbox) {
     // Chrome's sandbox cannot start as root (or under restrictive pod
     // seccomp); this is the documented workaround for both.
@@ -643,6 +659,44 @@ async function reportPageState(page) {
   return shown.length ? shown.join(', ') : 'main form';
 }
 
+/** Enforce the window placement AFTER launch via CDP. The launch flags alone
+ *  are not enough on a real desktop: Playwright/Chrome restore the saved
+ *  window bounds from the profile and activate the window anyway (verified:
+ *  --start-minimized still reported focus=true, visibility=visible). Setting
+ *  the OS window bounds through Browser.setWindowBounds is what actually
+ *  takes effect - minimized drops the window to the taskbar and hands focus
+ *  back to whatever you were doing; offscreen parks it at -32000,-32000
+ *  while keeping it un-minimized. Kept on a module-level CDP session so
+ *  screenshots can temporarily restore the window if needed. */
+let placementSession = null;
+let placementWindowId = null;
+
+async function applyWindowPlacement(context, page) {
+  if (CONFIG.headless || CONFIG.windowPlacement === 'maximized') return;
+  try {
+    placementSession = await context.newCDPSession(page);
+    ({ windowId: placementWindowId } = await placementSession.send('Browser.getWindowForTarget'));
+    if (CONFIG.windowPlacement === 'minimized') {
+      await placementSession.send('Browser.setWindowBounds', {
+        windowId: placementWindowId,
+        bounds: { windowState: 'minimized' },
+      });
+    } else if (CONFIG.windowPlacement === 'offscreen') {
+      await placementSession.send('Browser.setWindowBounds', {
+        windowId: placementWindowId,
+        bounds: { windowState: 'normal', left: -32000, top: -32000, width: 1920, height: 1080 },
+      });
+    } else {
+      return;
+    }
+    log(`  window placement applied: ${CONFIG.windowPlacement} (window will not take focus)`);
+  } catch (error) {
+    placementSession = null;
+    placementWindowId = null;
+    log(`  could not apply window placement ${CONFIG.windowPlacement}: ${error.message.split('\n')[0]}`);
+  }
+}
+
 /** The site keeps a device UUID + rate-limit state in localStorage, and the
  *  chat widget can sit on top of the form. */
 async function preparePage(context) {
@@ -716,6 +770,10 @@ async function preparePage(context) {
   page.on('pageerror', (error) => {
     log(`  site pageerror: ${String(error.message || error).replace(/\s+/g, ' ').trim().slice(0, 300)}`);
   });
+
+  // Minimize/offscreen the OS window before any navigation, so a headed
+  // session on your own desktop never sits on top of your work.
+  await applyWindowPlacement(context, page);
 
   return page;
 }
@@ -1382,7 +1440,7 @@ async function main() {
   log(`  interval    : ${formatDuration(CONFIG.cooldownMs)} between sessions`);
   log(`  sessions    : ${CONFIG.cycles === Infinity ? 'unlimited (Ctrl+C to stop)' : CONFIG.cycles}`);
   log(
-    `  browser     : ${CONFIG.headless ? 'headless' : 'headed (real window; under xvfb-run in CI)'}` +
+    `  browser     : ${CONFIG.headless ? 'headless' : `headed (real window; under xvfb-run in CI) [window: ${CONFIG.windowPlacement}]`}` +
       `${CONFIG.freshProfile ? ' | fresh profile + new deviceUUID every launch' : ' | persistent profile'}`,
   );
   if (CONFIG.manual) {
