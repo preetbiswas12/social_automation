@@ -60,6 +60,11 @@ jobs:
           HEADLESS: "0"
           FRESH_PROFILE: "1"
           EXIT_ON_FAILURE: "1"
+          # Gotify push on success/failure per link. Set both secrets in the
+          # repo settings to enable; empty means notifications stay off. The
+          # Gotify server must be reachable from the runner (public HTTPS URL).
+          GOTIFY_URL: ${{ secrets.GOTIFY_URL }}
+          GOTIFY_TOKEN: ${{ secrets.GOTIFY_TOKEN }}
         # openbox first (backgrounded, given a second to come up), then the
         # headed browser as the main process. The run log's "browser signals"
         # line is the page's own view of this: focus=true, a maximised window,

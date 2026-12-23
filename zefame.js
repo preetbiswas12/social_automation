@@ -102,6 +102,11 @@ const num = (value, fallback) => {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
 };
+/** Gotify priorities are integers 0-10; clamp anything else to the fallback. */
+const numPriority = (value, fallback) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.min(10, Math.max(0, Math.round(parsed))) : fallback;
+};
 
 /** HEADLESS=1 / HEADLESS=0 in the environment overrides the guess, so a
  *  container's config and the script can never disagree. */
@@ -169,6 +174,22 @@ const CONFIG = {
   noSandbox: bool(
     args['no-sandbox'],
     ENV.asRoot || ['1', 'true', 'yes'].includes((process.env.NO_SANDBOX || '').toLowerCase()),
+  ),
+  // Gotify push notifications (https://gotify.net): GOTIFY_URL is the server
+  // base URL, GOTIFY_TOKEN is the per-app token sent as X-Gotify-Key. Env
+  // only - the token must never be a CLI flag (visible in process lists) or
+  // written into config files/logs. Empty URL or token disables silently.
+  // GOTIFY_PRIORITY sets both; the _SUCCESS/_FAILURE variants override it
+  // (defaults: success 5 = normal sound, failure 8 = urgent).
+  gotifyUrl: String(process.env.GOTIFY_URL || '').replace(/\/+$/, ''),
+  gotifyToken: String(process.env.GOTIFY_TOKEN || ''),
+  gotifySuccessPriority: numPriority(
+    process.env.GOTIFY_PRIORITY_SUCCESS || process.env.GOTIFY_PRIORITY,
+    5,
+  ),
+  gotifyFailurePriority: numPriority(
+    process.env.GOTIFY_PRIORITY_FAILURE || process.env.GOTIFY_PRIORITY,
+    8,
   ),
 };
 
@@ -286,6 +307,66 @@ const stamp = () => new Date().toLocaleString('en-GB');
 
 function log(message) {
   console.log(`[${stamp()}]${target ? ` [${target}]` : ''} ${message}`);
+}
+
+/* ---------------------------------------------------------- Gotify push */
+
+/** POST one message to the Gotify server. Never throws and never logs the
+ *  token: a dead notification server must not kill or stall a session beyond
+ *  the 10 s abort timeout. Returns whether the server accepted it. */
+async function notifyGotify(title, message, priority) {
+  if (!CONFIG.gotifyUrl || !CONFIG.gotifyToken) return false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(`${CONFIG.gotifyUrl}/message`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Gotify-Key': CONFIG.gotifyToken,
+      },
+      body: JSON.stringify({ title, message, priority }),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      log(`  Gotify notification failed: HTTP ${res.status}`);
+      return false;
+    }
+    log(`  Gotify notification sent: ${title}`);
+    return true;
+  } catch (error) {
+    log(
+      `  Gotify notification failed: ${error.name === 'AbortError' ? 'timed out after 10s' : error.message}`,
+    );
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Send the per-session outcome (success, partial, or failure) to the phone
+ *  the moment it is known, with the link it belongs to. No-op unless both
+ *  GOTIFY_URL and GOTIFY_TOKEN are set. */
+async function notifyOutcome(outcome, session) {
+  if (!CONFIG.gotifyUrl || !CONFIG.gotifyToken) return;
+  const ok = outcome.result === 'success' && outcome.matched;
+  const partial = outcome.result === 'success' && !ok;
+  const slug = CONFIG.startUrl.split('/').filter(Boolean).pop() ?? '';
+  const label =
+    slug
+      .replace(/^free-/, '')
+      .split('-')
+      .filter(Boolean)
+      .map((w) => w[0].toUpperCase() + w.slice(1))
+      .join(' ') || target || 'Instagram';
+  const title = `${ok ? '✅' : partial ? '⚠️' : '❌'} ${label} ${ok ? 'success' : partial ? 'partial' : 'failed'}`;
+  const lines = [
+    `Link: ${CONFIG.reelUrl}`,
+    `Result: ${outcome.result} - ${String(outcome.message || '').slice(0, 300)}`,
+  ];
+  if (outcome.views) lines.push(`${label.includes('Like') ? 'Likes' : 'Views'}: ${outcome.views}`);
+  lines.push(session ? `Session: #${session}` : 'Manual run');
+  await notifyGotify(title, lines.join('\n'), ok ? CONFIG.gotifySuccessPriority : CONFIG.gotifyFailurePriority);
 }
 
 /** Sleep that gives up as soon as a stop is requested, so Ctrl+C (or systemd
@@ -1385,6 +1466,13 @@ async function main() {
     `  browser     : ${CONFIG.headless ? 'headless' : 'headed (real window; under xvfb-run in CI)'}` +
       `${CONFIG.freshProfile ? ' | fresh profile + new deviceUUID every launch' : ' | persistent profile'}`,
   );
+  log(
+    `  Gotify      : ${
+      CONFIG.gotifyUrl && CONFIG.gotifyToken
+        ? `on (${CONFIG.gotifyUrl}, success priority ${CONFIG.gotifySuccessPriority}, failure priority ${CONFIG.gotifyFailurePriority})`
+        : 'off (set GOTIFY_URL + GOTIFY_TOKEN to enable)'
+    }`,
+  );
   if (CONFIG.manual) {
     log('MANUAL MODE: you paste and click, the script only watches and reports.');
   }
@@ -1419,6 +1507,7 @@ async function main() {
     if (CONFIG.manual) {
       const manualPage = await ensureBrowser();
       const outcome = await runManual(manualPage);
+      await notifyOutcome(outcome, 0);
       recordRun({ session: 0, manual: true, ...outcome });
       writeStatus({ state: 'manual-finished', ...outcome });
       return;
@@ -1505,6 +1594,11 @@ async function main() {
         failures += 1;
         log(`  RESULT: ${outcome.result} - ${outcome.message}`);
       }
+
+      // Push the outcome to the phone right now, before the cooldown sleep.
+      // Awaited (bounded by notifyGotify's own 10 s timeout) so a one-shot
+      // run cannot exit before the notification leaves.
+      await notifyOutcome(outcome, session);
 
       recordRun({ session, ...outcome });
       writeStatus({
