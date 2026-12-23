@@ -39,8 +39,11 @@ jobs:
       - name: Dependencies
         run: |
           npm ci
-          if ! command -v xvfb-run >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y xvfb
+          # Xvfb gives the headed browser its virtual display; openbox is the
+          # window manager on that display, so the Chrome window maximises and
+          # takes focus like a real desktop instead of an unmanaged X screen.
+          if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v openbox >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y xvfb openbox
           fi
 
       - name: Install Chrome (smaller bundle)
@@ -57,7 +60,12 @@ jobs:
           HEADLESS: "0"
           FRESH_PROFILE: "1"
           EXIT_ON_FAILURE: "1"
-        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node views.js --sessions=1 --headless=false
+        # openbox first (backgrounded, given a second to come up), then the
+        # headed browser as the main process. The run log's "browser signals"
+        # line is the page's own view of this: focus=true, a maximised window,
+        # and headlessUA=false.
+        run: |
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" bash -c 'openbox >/tmp/openbox.log 2>&1 & sleep 1; exec node views.js --sessions=1 --headless=false'
 
       - name: Upload screenshots and logs
         if: always()

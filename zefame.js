@@ -450,16 +450,27 @@ async function reportDeviceId(page) {
 }
 
 /** The signals a bot check can see without any fingerprint tricks: whether the
- *  page thinks an automation driver is attached, and whether it thinks it is
- *  the visible tab. Logged once per session so a Turnstile/order rejection in
- *  CI can be compared against a local run at a glance. */
+ *  page thinks an automation driver is attached, whether it thinks it is the
+ *  visible and focused tab, the window/viewport sizes, and whether the
+ *  user-agent string outs this browser as headless. Logged once per session so
+ *  a Turnstile/order rejection in CI can be compared against a local run at a
+ *  glance - plus, when an Xvfb+window-manager desktop is set up right, this is
+ *  the line that proves the headed browser identifies as a real window. */
 async function reportBrowserSignals(page) {
   try {
     const signals = await page.evaluate(() => ({
       webdriver: navigator.webdriver,
       visibility: document.visibilityState,
+      focus: document.hasFocus(),
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+      windowSize: `${window.outerWidth}x${window.outerHeight}`,
+      headlessUA: /HeadlessChrome/.test(navigator.userAgent),
     }));
-    log(`  browser signals: webdriver=${signals.webdriver} visibility=${signals.visibility}`);
+    log(
+      `  browser signals: webdriver=${signals.webdriver} visibility=${signals.visibility} ` +
+        `focus=${signals.focus} viewport=${signals.viewport} window=${signals.windowSize} ` +
+        `headlessUA=${signals.headlessUA}`,
+    );
   } catch {
     log('  browser signals: could not be read');
   }
