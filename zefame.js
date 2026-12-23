@@ -192,17 +192,36 @@ let target = CONFIG.target;
  *  command line case is unchanged.
  */
 const PROFILE_DIR = () => {
-  // Check if user wants to use their real Chrome profile (with login/cookies)
+  // An explicit user-data directory wins over everything else. This is the
+  // LOCAL way to run with your cookies/login/history: point it at a copy of
+  // your Chrome "User Data" folder (made while Chrome is closed, on this same
+  // machine/user so the encrypted cookies still decrypt), e.g.
+  //   CHROME_USER_DATA_DIR=C:\path\to\copied-profile node views.js
+  // Your real profile is never touched by automation writes this way. This
+  // cannot work on GitHub Actions: cookies are encrypted bound to this
+  // machine/user, and the runner's datacenter IP is the actual blocker there.
+  const customDir = process.env.CHROME_USER_DATA_DIR || args['chrome-user-data-dir'];
+  if (typeof customDir === 'string' && customDir && customDir !== 'true') {
+    const resolved = path.resolve(customDir);
+    log(`  Using custom Chrome profile: ${resolved}`);
+    return resolved;
+  }
+
+  // Check if user wants to use their real Chrome profile (with login/cookies).
+  // Local only, and Chrome must be fully closed first (it locks the profile);
+  // automation writes go into your real profile, so the copied-dir option
+  // above is the safer choice. Note launchPersistentContext expects the
+  // user-data ROOT (which contains the "Default" profile subfolder), not the
+  // subfolder itself - the old code passed .../Default and was wrong.
   const useRealProfile = CONFIG.useRealProfile || process.env.USE_REAL_PROFILE === '1';
-  
+
   if (useRealProfile) {
-    // Windows Chrome default profile path
     const realProfile = process.platform === 'win32'
-      ? path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/User Data/Default')
+      ? path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/User Data')
       : process.platform === 'darwin'
-        ? path.join(process.env.HOME || '', 'Library/Application Support/Google/Chrome/Default')
-        : path.join(process.env.HOME || '', '.config/google-chrome/Default');
-    
+        ? path.join(process.env.HOME || '', 'Library/Application Support/Google/Chrome')
+        : path.join(process.env.HOME || '', '.config/google-chrome');
+
     log(`  Using REAL Chrome profile: ${realProfile}`);
     return realProfile;
   }
