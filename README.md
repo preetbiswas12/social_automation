@@ -409,29 +409,6 @@ node zefame.js --cooldown=660000          # 11 min, if you hit the rate limit
 - `shots/session-001-success-1756360000000.png` — one screenshot per session
 - `logs/runs.jsonl` — one JSON line per session (`session`, `result`, `views`, `message`)
 
-### Gotify notifications (success/failure per link)
-
-Set `GOTIFY_URL` (your [Gotify](https://gotify.net/docs/install) server base
-URL) and `GOTIFY_TOKEN` (the token of an app you created in its web UI) in the
-environment, and every session outcome is pushed to your phone the moment it
-lands — success, partial, or failure — with the reel link, the result, and the
-delivered quantity:
-
-```bash
-export GOTIFY_URL=http://localhost:8080   # or your server's LAN/public URL
-export GOTIFY_TOKEN=AXxxxxxxxxxxxxxx      # shown once when the app is created
-node views.js
-```
-
-Optional: `GOTIFY_PRIORITY` (0–10, sets both), `GOTIFY_PRIORITY_SUCCESS`
-(default 5), `GOTIFY_PRIORITY_FAILURE` (default 8, urgent). The token is read
-from the environment only — never a CLI flag, never logged. With either
-variable unset, notifications are off and nothing changes. The server must be
-reachable from wherever the script runs (same host/LAN locally; a public HTTPS
-URL for GitHub Actions, where the values come from the `GOTIFY_URL` /
-`GOTIFY_TOKEN` repo secrets). A notification failure is logged and never
-blocks or fails a session.
-
 ## Things worth knowing
 
 **Use `--headless` at your own risk.** The site runs a Cloudflare Turnstile check
