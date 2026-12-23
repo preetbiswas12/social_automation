@@ -23,7 +23,9 @@
  */
 
 import { chromium } from 'playwright';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -139,6 +141,26 @@ const CONFIG = {
   // Set by views.js / likes.js through run(). Each service needs its own
   // Chromium profile, so that two can run at the same time.
   target: String(args.target ?? ''),
+  // Fresh profile (and therefore fresh site deviceUUID) on every launch.
+  // Closing a persistent context is NOT enough: the profile directory on disk
+  // keeps localStorage, so the same deviceUUID comes back next launch and the
+  // site associates the repeat orders with it. Fresh mode uses a one-off temp
+  // profile dir, seeds a brand-new deviceUUID into localStorage before the
+  // site's own script runs, and deletes the dir when the context closes.
+  // On by default in CI (GitHub Actions sets CI=true; workflows also set
+  // FRESH_PROFILE=1). Opt out with --fresh-profile=false / FRESH_PROFILE=0.
+  freshProfile: bool(
+    args['fresh-profile'],
+    process.env.FRESH_PROFILE
+      ? ['1', 'true', 'yes'].includes(process.env.FRESH_PROFILE.toLowerCase())
+      : process.env.CI === 'true',
+  ),
+  // GitHub Actions runs one session and must go red when that session fails,
+  // otherwise the job stays green and the screenshot-upload step (if: failure())
+  // never runs. The dashboard supervisor treats a non-zero exit as a crash and
+  // restarts, so this stays opt-in (workflows set EXIT_ON_FAILURE=1).
+  exitOnFailure:
+    bool(args['exit-on-failure'], ['1', 'true', 'yes'].includes((process.env.EXIT_ON_FAILURE || '').toLowerCase())),
 };
 
 const SHOTS_DIR = path.join(ROOT, 'shots');
@@ -185,11 +207,51 @@ const PROFILE_DIR = () => {
     return realProfile;
   }
   
+  // Fresh mode: one-off temp profile per launch, removed when the context
+  // closes. This is what guarantees a different deviceUUID every run - a
+  // reused .chrome-profile directory keeps the site's localStorage, and
+  // merely closing the browser context (the previous "fix") changes nothing.
+  if (CONFIG.freshProfile) return ensureFreshProfileDir();
+
   // Default: isolated profile per target
   return target
     ? path.join(ROOT, '.chrome-profile', target.replace(/[^A-Za-z0-9_-]/g, '') || 'default')
     : path.join(ROOT, '.chrome-profile');
 };
+
+/* ------------------------------------------------------- fresh profile */
+
+/** The one-off profile dir + deviceUUID for the current launch, created on
+ *  first use and reused by every launch attempt of that launch() call. */
+let freshProfileDir = null;
+let freshDeviceUUID = null;
+
+function ensureFreshProfileDir() {
+  if (!freshProfileDir) {
+    const label = (target || 'default').replace(/[^A-Za-z0-9_-]/g, '') || 'default';
+    freshProfileDir = fs.mkdtempSync(path.join(os.tmpdir(), `zefame-${label}-`));
+    freshDeviceUUID = crypto.randomUUID();
+    log(`  fresh profile dir: ${freshProfileDir}`);
+    log(`  fresh deviceUUID : ${freshDeviceUUID}`);
+  }
+  return freshProfileDir;
+}
+
+async function removeFreshProfile() {
+  if (!freshProfileDir) return;
+  const dir = freshProfileDir;
+  freshProfileDir = null;
+  freshDeviceUUID = null;
+  // maxRetries covers Chrome still releasing profile file handles (common on
+  // Windows right after close). If it still fails, say so rather than leaving
+  // silent temp dirs behind on every run.
+  await fs.promises
+    .rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+    .catch(() => {});
+  if (fs.existsSync(dir)) {
+    log(`  WARNING: could not delete fresh profile dir (left in temp): ${dir}`);
+  }
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const stamp = () => new Date().toLocaleString('en-GB');
@@ -364,23 +426,42 @@ async function launch() {
     return adopt(await chromium.launchPersistentContext(PROFILE_DIR(), options));
   } catch (error) {
     log(`Could not start a browser. On Linux run: npx playwright install --with-deps chromium`);
+    await removeFreshProfile();
     throw lastError ?? error;
   }
 }
 
 /**
- * Chrome discards this site's localStorage when the profile closes (verified:
- * the deviceUUID never lands in .chrome-profile), so the site mints a new
- * device id on every launch. That is only a diagnostic - our own 6 minute
- * cooldown is what actually paces the runs, so we never go faster than the
- * site intends. We just report the id so it is visible.
+ * Read back the deviceUUID the site is actually using on this page, so a run
+ * log proves whether this launch got a fresh one. In fresh-profile mode the
+ * UUID is seeded before the site's script runs (see preparePage) and this is
+ * the check that the seed landed; otherwise the site mints/keeps whatever its
+ * localStorage already holds for this profile.
  */
 async function reportDeviceId(page) {
   try {
     const id = await page.evaluate(() => localStorage.getItem('deviceUUID'));
     log(`Site device id: ${id || '(not set yet)'}`);
+    return id;
   } catch {
     log('Site device id: could not be read');
+    return null;
+  }
+}
+
+/** The signals a bot check can see without any fingerprint tricks: whether the
+ *  page thinks an automation driver is attached, and whether it thinks it is
+ *  the visible tab. Logged once per session so a Turnstile/order rejection in
+ *  CI can be compared against a local run at a glance. */
+async function reportBrowserSignals(page) {
+  try {
+    const signals = await page.evaluate(() => ({
+      webdriver: navigator.webdriver,
+      visibility: document.visibilityState,
+    }));
+    log(`  browser signals: webdriver=${signals.webdriver} visibility=${signals.visibility}`);
+  } catch {
+    log('  browser signals: could not be read');
   }
 }
 
@@ -437,6 +518,30 @@ async function reportPageState(page) {
 /** The site keeps a device UUID + rate-limit state in localStorage, and the
  *  chat widget can sit on top of the form. */
 async function preparePage(context) {
+  // Fresh mode: put this launch's brand-new deviceUUID in localStorage so the
+  // id the site reads on DOMContentLoaded (and then sends with its check/order
+  // calls) is this launch's, not a previous run's. Verified against the live
+  // page: a bare setItem at document-start is denied storage access in this
+  // Chrome, so register the write on DOMContentLoaded instead - init scripts
+  // run before page scripts, so this handler is registered (and therefore
+  // fires) before the site's own DOMContentLoaded handler reads the value.
+  // Runs on every navigation of this context, always with the same per-launch
+  // value, so in-session calls stay consistent with each other.
+  if (CONFIG.freshProfile && freshDeviceUUID) {
+    await context.addInitScript((uuid) => {
+      const seed = () => {
+        try {
+          localStorage.setItem('deviceUUID', uuid);
+        } catch {
+          // Storage can be unavailable on some origins; the fresh profile dir
+          // still makes the site mint its own new id on first load.
+        }
+      };
+      seed();
+      document.addEventListener('DOMContentLoaded', seed);
+    }, freshDeviceUUID);
+  }
+
   await context.addInitScript(() => {
     // The page drags in two separate chat/feedback widgets that can sit on top
     // of the form. Crisp is #crisp-chat-box etc; the other is GetSiteControl,
@@ -469,6 +574,21 @@ async function preparePage(context) {
   });
 
   const page = context.pages()[0] ?? (await context.newPage());
+
+  // Forward the site's own console errors and its device/order breadcrumbs.
+  // The interesting ones (its "Order error:" console.error, Turnstile
+  // failures) are otherwise invisible behind the generic on-page message.
+  page.on('console', (msg) => {
+    const text = msg.text().replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (!text) return;
+    if (msg.type() === 'error' || /device uuid|order|turnstile/i.test(text)) {
+      log(`  site console: ${text}`);
+    }
+  });
+  page.on('pageerror', (error) => {
+    log(`  site pageerror: ${String(error.message || error).replace(/\s+/g, ' ').trim().slice(0, 300)}`);
+  });
+
   return page;
 }
 
@@ -593,6 +713,43 @@ function adopt(context) {
   context.setDefaultTimeout(0);
   context.setDefaultNavigationTimeout(0);
   liveContext = context;
+
+  // Fresh profile dirs are one-off: delete this launch's dir as soon as its
+  // context closes, whichever path closed it (session end, retry, SIGINT).
+  // removeFreshProfile() nulls the module vars so the next launch mints a new
+  // dir + UUID instead of reusing this launch's.
+  if (CONFIG.freshProfile && freshProfileDir) {
+    const dirToClean = freshProfileDir;
+    context.on('close', () => {
+      fs.promises.rm(dirToClean, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => {});
+      if (freshProfileDir === dirToClean) {
+        freshProfileDir = null;
+        freshDeviceUUID = null;
+      }
+    });
+  }
+
+  // Log the site's API answers (config / check / checkPostId / order). The
+  // page collapses almost every failure into the generic "Order error" text,
+  // so without this the log cannot say whether the order call was rejected by
+  // the server or never got a Turnstile token in the first place. Only the
+  // response body is logged - the request (which carries cf_token) never is.
+  context.on('response', async (res) => {
+    try {
+      const url = res.url();
+      if (!url.includes('api.zefame.com/api_free.php')) return;
+      let action = new URL(url).searchParams.get('action') || '';
+      if (!action) {
+        const posted = res.request().postData() || '';
+        action = decodeURIComponent(/action=([^&]+)/.exec(posted)?.[1] || '');
+      }
+      const body = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 300);
+      log(`  api ${action || '?'} -> HTTP ${res.status()}${body ? ` ${body}` : ''}`);
+    } catch {
+      // A response listener must never break the session it only observes.
+    }
+  });
+
   return context;
 }
 
@@ -899,6 +1056,18 @@ async function runCycle(page, session) {
 
   await openForm(page);
 
+  // Prove which deviceUUID this session is ordering as, and what bot-check
+  // signals the page sees, before anything is submitted.
+  const siteDeviceId = await reportDeviceId(page);
+  if (CONFIG.freshProfile && freshDeviceUUID) {
+    log(
+      siteDeviceId === freshDeviceUUID
+        ? '  deviceUUID: fresh seed confirmed (different from every previous run)'
+        : `  deviceUUID: WARNING - site is using ${siteDeviceId || '(none)'}, not the fresh seed ${freshDeviceUUID}`,
+    );
+  }
+  await reportBrowserSignals(page);
+
   if (CONFIG.check) {
     await screenshot(page, `check-session-${label}`);
     log('Check mode: form is filled, "Get Now" was NOT clicked.');
@@ -1050,6 +1219,15 @@ async function watchManually(page) {
 async function runCheck(page) {
   log('Check mode: no order will be placed.');
   await openForm(page);
+  const siteDeviceId = await reportDeviceId(page);
+  if (CONFIG.freshProfile && freshDeviceUUID) {
+    log(
+      siteDeviceId === freshDeviceUUID
+        ? '  deviceUUID: fresh seed confirmed (different from every previous run)'
+        : `  deviceUUID: WARNING - site is using ${siteDeviceId || '(none)'}, not the fresh seed ${freshDeviceUUID}`,
+    );
+  }
+  await reportBrowserSignals(page);
   for (const [name, selector] of Object.entries(SELECTORS)) {
     const found = (await page.locator(selector).count()) > 0;
     log(`  ${found ? 'OK  ' : 'MISS'} ${name} (${selector})`);
@@ -1075,6 +1253,10 @@ async function main() {
   log(`  per session : click, then wait for the success page (no deadline)`);
   log(`  interval    : ${formatDuration(CONFIG.cooldownMs)} between sessions`);
   log(`  sessions    : ${CONFIG.cycles === Infinity ? 'unlimited (Ctrl+C to stop)' : CONFIG.cycles}`);
+  log(
+    `  browser     : ${CONFIG.headless ? 'headless' : 'headed (real window; under xvfb-run in CI)'}` +
+      `${CONFIG.freshProfile ? ' | fresh profile + new deviceUUID every launch' : ' | persistent profile'}`,
+  );
   if (CONFIG.manual) {
     log('MANUAL MODE: you paste and click, the script only watches and reports.');
   }
@@ -1129,12 +1311,18 @@ async function main() {
       session += 1;
       let outcome;
 
-      // FRESH BROWSER PER SESSION: Close old context to clear localStorage/Device UUID
-      // This prevents the site from tracking repeat requests via cached Device UUID
+      // Fresh browser per session: close the old context AND delete its temp
+      // profile dir. Closing alone keeps localStorage (and the deviceUUID in
+      // it) on disk for the next launch; deleting the dir is what actually
+      // makes the next session start with a different deviceUUID. In
+      // persistent-profile mode removeFreshProfile() is a no-op and this is
+      // just the old close-and-reopen behaviour.
       if (context) {
-        log('  closing browser to clear Device UUID cache for fresh session');
+        log(`  closing browser${CONFIG.freshProfile ? ' and deleting its fresh profile for a new deviceUUID' : ''} for fresh session`);
         await context.close().catch(() => {});
         context = null;
+        page = null;
+        await removeFreshProfile();
       }
 
       // One retry, because a dead browser is recoverable and a real failure
@@ -1159,6 +1347,7 @@ async function main() {
             context = null;
             page = null;
             liveContext = null;
+            await removeFreshProfile();
             continue;
           }
 
@@ -1203,11 +1392,21 @@ async function main() {
 
     log('');
     log(`ALL DONE. ${session - failures}/${session} sessions confirmed the success text.`);
+    // One-shot runners (GitHub Actions) opt into a failing exit code so a
+    // failed order turns the job red and its `if: failure()` screenshot
+    // upload actually runs. views.js/likes.js already exit with
+    // process.exitCode. The dashboard never sets this: its supervisor would
+    // read a non-zero exit as a crash and restart a finished batch.
+    if (failures > 0 && CONFIG.exitOnFailure) {
+      process.exitCode = 1;
+      log(`Exiting with code 1: ${failures} session(s) failed (--exit-on-failure).`);
+    }
     log(`History: ${path.relative(ROOT, path.join(LOGS_DIR, 'runs.jsonl'))}`);
     // Drop the promised next-session time, since there isn't one.
     writeStatus({ state: 'finished', sessionsRun: session, failures, nextSessionAt: null });
   } finally {
     if (context) await context.close().catch(() => {});
+    await removeFreshProfile();
     // No process.exit() here. Windows keeps the persistent profile's handles
     // alive and the process would hang, but exiting from finally would kill it
     // before the error handler below could report a fatal error. The exit

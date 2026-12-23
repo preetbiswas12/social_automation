@@ -5,9 +5,19 @@ name: Zefame likes
 # 31-minute interval (cron minute patterns alternate 31/29, and the 29-minute
 # gap would trip the site's own 30-minute per-link limit every other run).
 #
-# Each run: one real 10-like order, in a headed browser under xvfb-run. First
-# manual dispatch is the experiment - if it lands "Order error", the shared
-# datacenter IP is blocked and Actions is off the table.
+# Each run: one real 10-like order, in a HEADED browser on a virtual display
+# (xvfb-run) - headed on purpose, because a headless browser gets the
+# Cloudflare Turnstile check escalated on it. FRESH_PROFILE=1 makes every
+# launch use a one-off temp Chromium profile with a brand-new deviceUUID
+# seeded into the site's localStorage, so the UUID is different on every run
+# (closing a persistent context alone does NOT do this - the profile on disk
+# keeps the old UUID). EXIT_ON_FAILURE=1 makes a failed order fail the job,
+# so the screenshot/log upload below actually runs.
+#
+# If a run still ends in "Order error", read its `api order ->` log line: it
+# prints the API's real answer. A Turnstile/IP rejection there means the
+# runner's datacenter IP is being refused server-side, which no browser flag
+# in this repo can change.
 
 on:
   workflow_dispatch:
@@ -30,7 +40,9 @@ jobs:
       - name: Dependencies
         run: |
           npm ci
-          command -v xvfb-run || sudo apt-get update && sudo apt-get install -y xvfb
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y xvfb
+          fi
 
       - name: Install Chrome (smaller bundle)
         run: npx playwright install --with-deps chrome
@@ -39,12 +51,22 @@ jobs:
         # No --max-wait: the session waits until the site shows success or an
         # error page, however long that takes. timeout-minutes above is the
         # hard backstop so a run that never gets a result still ends.
-        run: xvfb-run -a node likes.js --sessions=1
+        # HEADLESS=0 + --headless=false pin the browser to headed mode on the
+        # Xvfb display instead of relying on DISPLAY detection; the screen
+        # size gives --start-maximized a realistic window to maximise into.
+        env:
+          HEADLESS: "0"
+          FRESH_PROFILE: "1"
+          EXIT_ON_FAILURE: "1"
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" node likes.js --sessions=1 --headless=false
 
-      - name: Upload screenshots if the run failed
-        if: failure()
+      - name: Upload screenshots and logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: shots
-          path: shots/
+          name: likes-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            shots/
+            logs/
           if-no-files-found: ignore
+          retention-days: 7
