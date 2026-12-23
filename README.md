@@ -123,6 +123,56 @@ npm run manual     # you paste and click, the script only watches
 npm run config     # validate config.json and exit
 ```
 
+## Run indefinitely without sudo or Docker (Kubernetes / shared Node host)
+
+For a restricted pod/shared server where only Node can run and you have no
+root, no `apt`, and no Docker: install everything user-local, then leave the
+loop running detached. There is no display in such an environment, so the
+browser runs headless (detected automatically when `DISPLAY` is unset).
+
+```bash
+git clone https://github.com/preetbiswas12/social_automation.git
+cd social_automation
+npm ci
+
+# Browsers live in the workspace (persistent across pod restarts if the
+# workspace is a volume). No --with-deps: that needs sudo.
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.playwright-browsers"
+npx playwright install chromium
+
+# If that Chromium will not launch because the host lacks its system
+# libraries, and the host already has a Chrome/Chromium, use it instead:
+# export CHROME_EXECUTABLE_PATH="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+
+export HEADLESS=1        # no DISPLAY in a pod; autodetected if unset
+export FRESH_PROFILE=1   # new temp profile + deviceUUID every launch
+# export NO_SANDBOX=1   # only if launch fails with sandbox/seccomp errors
+
+mkdir -p logs
+nohup node views.js > logs/views.out 2>&1 &   # likes: node likes.js (separate process/profile)
+tail -f logs/views.out
+```
+
+Notes for this environment:
+
+- **Indefinite means self-recovering, and disk-bounded.** A failed session is
+  logged and the loop retries next cycle forever; a crashed browser gets one
+  immediate retry, then the next cycle relaunches it. Screenshots keep only
+  the newest 20 per target, `runs.jsonl` rotates at 5 MB, and dashboard logs
+  cap at 2 MB, so nothing grows without bound.
+- **One workflow per process.** Run views *or* likes in a pod unless memory
+  allows two Chromiums; each workflow is its own browser either way.
+- **Pod restarts kill the process.** `nohup`/tmux survives *your* terminal
+  disconnecting, not the pod dying. If this runs as a Deployment, point its
+  command at `node views.js` with the env above and the code/browsers on a
+  persistent volume; Kubernetes restarts it, and the script handles the
+  `SIGTERM` from termination by closing the browser cleanly.
+- **Success still depends on the network.** Headless from a datacenter/
+  institution egress IP, the Cloudflare Turnstile check may refuse most
+  orders (see the Cloudflare section below) — the loop keeps trying and the
+  `api ...` log lines say why each attempt ended. That part is the network,
+  not the runtime.
+
 ## Run on Render
 
 `render.yaml` and a `Dockerfile` are included. From the repo, run:

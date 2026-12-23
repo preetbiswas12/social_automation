@@ -161,6 +161,15 @@ const CONFIG = {
   // restarts, so this stays opt-in (workflows set EXIT_ON_FAILURE=1).
   exitOnFailure:
     bool(args['exit-on-failure'], ['1', 'true', 'yes'].includes((process.env.EXIT_ON_FAILURE || '').toLowerCase())),
+  // Chrome's sandbox cannot start as root, and in many Kubernetes pods it also
+  // cannot start for a normal user (seccomp/user-namespace restrictions). Root
+  // implies it automatically; NO_SANDBOX=1 / --no-sandbox opts in explicitly
+  // for those pods. Only needed where the sandbox is blocked - leaving it on
+  // elsewhere just weakens Chrome's own isolation for no benefit.
+  noSandbox: bool(
+    args['no-sandbox'],
+    ENV.asRoot || ['1', 'true', 'yes'].includes((process.env.NO_SANDBOX || '').toLowerCase()),
+  ),
 };
 
 const SHOTS_DIR = path.join(ROOT, 'shots');
@@ -314,11 +323,35 @@ function ensureDirs() {
   for (const dir of [SHOTS_DIR, LOGS_DIR]) fs.mkdirSync(dir, { recursive: true });
 }
 
+/** runs.jsonl is append-only history; on an indefinite run it needs a cap or
+ *  it eventually fills the pod/workspace disk. At ~5 MB the current file is
+ *  rotated to runs.jsonl.1 (previous .1 replaced) and a fresh one started, so
+ *  at most ~10 MB is ever kept. Rotation failures never break a session. */
+const MAX_RUNS_BYTES = 5 * 1024 * 1024;
+
+function rotateRunsLog() {
+  const file = path.join(LOGS_DIR, 'runs.jsonl');
+  try {
+    if (fs.statSync(file).size > MAX_RUNS_BYTES) {
+      const rotated = `${file}.1`;
+      try {
+        fs.rmSync(rotated, { force: true });
+      } catch {
+        // Windows rename needs the destination gone first; ignore failures.
+      }
+      fs.renameSync(file, rotated);
+    }
+  } catch {
+    // Missing file (first run) or rotation hiccup: appending still works.
+  }
+}
+
 function recordRun(entry) {
   // A fresh checkout has no logs/ directory until the first session ends, and
   // some writes happen before that - create it on the spot so a writer can
   // never fail with ENOENT depending on call order.
   fs.mkdirSync(LOGS_DIR, { recursive: true });
+  rotateRunsLog();
   const line = JSON.stringify({
     at: new Date().toISOString(),
     ...(target ? { target } : {}),
@@ -345,12 +378,40 @@ function writeStatus(patch) {
   fs.writeFileSync(file, JSON.stringify(next, null, 2));
 }
 
+/** Session screenshots are one PNG per cycle; left alone they fill a disk on
+ *  an indefinite run within weeks. Keep only the newest few per target.
+ *  check/manual screenshots are named differently and are never pruned. */
+const MAX_SESSION_SHOTS = 20;
+
+async function pruneSessionShots() {
+  const prefix = `${target ? `${target}-` : ''}session-`;
+  try {
+    const names = (await fs.promises.readdir(SHOTS_DIR)).filter((n) => n.startsWith(prefix));
+    const withTimes = await Promise.all(
+      names.map(async (n) => {
+        try {
+          return { name: n, mtimeMs: (await fs.promises.stat(path.join(SHOTS_DIR, n))).mtimeMs };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const sorted = withTimes.filter(Boolean).sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of sorted.slice(MAX_SESSION_SHOTS)) {
+      await fs.promises.rm(path.join(SHOTS_DIR, old.name), { force: true }).catch(() => {});
+    }
+  } catch {
+    // Pruning is housekeeping; it must never fail the session it tidies up after.
+  }
+}
+
 async function screenshot(page, name) {
   if (!CONFIG.screenshots) return;
   const file = path.join(SHOTS_DIR, `${target ? `${target}-` : ''}${name}.png`);
   try {
     await page.screenshot({ path: file, fullPage: false });
     log(`  screenshot: ${path.relative(ROOT, file)}`);
+    await pruneSessionShots();
   } catch (error) {
     log(`  screenshot failed: ${error.message}`);
   }
@@ -380,13 +441,31 @@ function requestStop(quitNow) {
 process.on('SIGINT', () => requestStop(true));
 process.on('SIGTERM', () => requestStop(false));
 
+/** Playwright's bundle normally lives under ~/.cache/ms-playwright. In
+ *  restricted containers (Kubernetes pods with a random UID, HOME=/root or
+ *  unset) that home may not be writable, which breaks both `playwright
+ *  install` and launch. If - and only if - HOME is not writable and no
+ *  explicit PLAYWRIGHT_BROWSERS_PATH was given, fall back to the OS temp dir,
+ *  which is writable in essentially every pod. Normal machines are untouched. */
+function ensureBrowsersPath() {
+  if (process.env.PLAYWRIGHT_BROWSERS_PATH) return;
+  try {
+    fs.accessSync(os.homedir(), fs.constants.W_OK);
+  } catch {
+    process.env.PLAYWRIGHT_BROWSERS_PATH = path.join(os.tmpdir(), 'ms-playwright');
+    log(`  HOME is not writable here; using PLAYWRIGHT_BROWSERS_PATH=${process.env.PLAYWRIGHT_BROWSERS_PATH}`);
+  }
+}
+
 async function launch() {
   ensureDirs();
+  ensureBrowsersPath();
 
   const args = ['--disable-blink-features=AutomationControlled'];
   if (!CONFIG.headless) args.push('--start-maximized');
-  if (ENV.asRoot) {
-    // Chrome's sandbox cannot start as root; this is the documented workaround.
+  if (CONFIG.noSandbox) {
+    // Chrome's sandbox cannot start as root (or under restrictive pod
+    // seccomp); this is the documented workaround for both.
     args.push('--no-sandbox', '--disable-setuid-sandbox');
   }
   // Containers often have a tiny /dev/shm, which makes Chrome crash on render.
@@ -417,8 +496,27 @@ async function launch() {
 
   log(
     `Launching browser (${CONFIG.headless ? 'headless, so no window is drawn' : 'headed, a window opens for you to watch'}` +
-      `${ENV.asRoot ? ', running as root so --no-sandbox is set' : ''})...`,
+      `${CONFIG.noSandbox ? ', --no-sandbox is set' : ''})...`,
   );
+
+  // An explicit system browser wins: on hosts where installing Playwright's
+  // bundle (or its OS libraries) is not possible - no sudo, no Docker - a
+  // preinstalled Chrome/Chromium is the only browser available. Set
+  // CHROME_EXECUTABLE_PATH=/path/to/chrome to use it directly.
+  const executablePath = process.env.CHROME_EXECUTABLE_PATH;
+  if (executablePath) {
+    try {
+      const context = adopt(
+        await chromium.launchPersistentContext(PROFILE_DIR(), { ...options, executablePath }),
+      );
+      log(`  started the browser at CHROME_EXECUTABLE_PATH=${executablePath}`);
+      return context;
+    } catch (error) {
+      log(`  browser at CHROME_EXECUTABLE_PATH would not start: ${error.message.split('\n')[0]}`);
+      await removeFreshProfile();
+      throw error;
+    }
+  }
 
   // Prefer a real Chrome if one is installed, else Playwright's Chromium. The
   // Playwright image ships Chromium only, so branded Chrome being absent is
@@ -1363,12 +1461,19 @@ async function main() {
           outcome = await runCycle(activePage, session);
           break;
         } catch (error) {
+          // Launch failures count too: on a long unattended run a transient
+          // browser-start failure (OOM moment, temp-dir hiccup) should get the
+          // same one immediate retry as a mid-session crash. A permanently
+          // missing browser still fails the session and the loop retries next
+          // cycle, which is the correct indefinite-run behaviour.
           const recoverable =
             error.message.includes('Target closed') ||
             error.message.includes('has been closed') ||
             error.message.includes('browser has disconnected') ||
             error.message.includes('Protocol error') ||
-            error.message.includes('Connection closed');
+            error.message.includes('Connection closed') ||
+            error.message.includes('launchPersistentContext') ||
+            /Failed to launch/i.test(error.message);
 
           if (recoverable && attempt === 1 && !stopping) {
             log(`  SESSION ${session}: ${error.message.split('\n')[0]}`);
