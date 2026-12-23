@@ -269,6 +269,23 @@ options are: run headed under `xvfb-run` (a real browser on a virtual display),
 or stop. I have not built any challenge-solving or fingerprint-spoofing into
 this, and I would not add it.
 
+GitHub Actions runs headed under Xvfb (1920x1080) with `HEADLESS=0`, and with
+`FRESH_PROFILE=1` every launch gets a one-off temp Chromium profile plus a
+brand-new `deviceUUID` seeded into the site's localStorage, so the UUID is
+different on every run (closing a persistent context alone is not enough: the
+profile directory on disk keeps the old UUID). Run logs print the site's
+deviceUUID, a `webdriver`/`visibility` signal check, and every
+`api.zefame.com` response, because the page masks almost every failure as the
+generic "Order error". With that logging in place, GitHub-hosted runs fail
+with `[Cloudflare Turnstile] Error: 600010` (Cloudflare's generic
+challenge-failure / bot-behavior code) and **no order API call is ever made**:
+the check passes, the countdown runs, and the invisible widget refuses to
+issue a token from the runner's datacenter IP. No browser flag available here
+changes Cloudflare's mind about that IP; a residential connection passes
+intermittently. Failed Actions sessions exit non-zero (`EXIT_ON_FAILURE=1`)
+so the job goes red and its screenshots/logs are uploaded — expect red runs
+from the pinger while this is the case.
+
 A sustained automated loop on a free service is also a good way to get your
 server's IP blocked, and it is against both Zefame's and Instagram's terms.
 The 6 minute interval stays above Zefame's stated 5 minute cooldown, which is
